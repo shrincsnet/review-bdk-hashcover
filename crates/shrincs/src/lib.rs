@@ -100,6 +100,9 @@ pub enum Error {
     WotsCGrindExhausted,
     /// The signing context is longer than [`MAX_CONTEXT_SIZE`] bytes.
     ContextTooLong,
+    /// A secret key's embedded values do not match what key generation produces from its seeds
+    /// and tree structure.
+    KeyMismatch,
     /// The stateful tree has more leaves than the caller-supplied limit allows computing.
     TreeTooLarge,
     /// A byte string has the wrong length for the key it should encode.
@@ -114,6 +117,7 @@ impl fmt::Display for Error {
             Error::InvalidFxmssStructure => "invalid FXMSS tree structure",
             Error::WotsCGrindExhausted => "WOTS+C grinding exhausted",
             Error::ContextTooLong => "signing context longer than 255 bytes",
+            Error::KeyMismatch => "secret key does not match its seeds and structure",
             Error::TreeTooLarge => "stateful tree exceeds the allowed number of leaves",
             Error::InvalidLength => "invalid key length",
             Error::InvalidHex => "invalid hex string",
@@ -165,8 +169,12 @@ impl Structure {
         })
     }
 
-    /// Parses the 2-byte encoding: a shape byte followed by a depth byte.
+    /// Parses the 2-byte encoding: a shape byte followed by a depth byte. A depth of zero is
+    /// rejected, as it has no usable stateful leaf.
     pub const fn from_bytes(bytes: [u8; 2]) -> Result<Self, Error> {
+        if bytes[1] == 0 {
+            return Err(Error::InvalidFxmssStructure);
+        }
         match bytes[0] {
             FXMSS_SHAPE_UNBALANCED => Ok(Self::unbalanced(bytes[1])),
             FXMSS_SHAPE_BALANCED => Self::balanced(bytes[1]),
@@ -436,10 +444,28 @@ impl SecretKey {
     /// Parses a serialized secret key, validating the embedded FXMSS structure.
     ///
     /// The embedded roots are trusted, not recomputed: a key with roots that do not match its
-    /// seeds produces signatures that fail verification.
+    /// seeds produces signatures that fail verification. Use [`SecretKey::from_bytes_checked`]
+    /// to import a key from an untrusted source.
     pub fn from_bytes(bytes: [u8; SECRET_KEY_SIZE]) -> Result<Self, Error> {
         Structure::from_bytes([bytes[64], bytes[65]])?;
         Ok(SecretKey(bytes))
+    }
+
+    /// Parses a serialized secret key and verifies it against key generation: the seeds and the
+    /// tree structure must reproduce the embedded roots. This costs as much as [`keygen_with_limit`]
+    /// with the same `max_leaves`, and fails with [`Error::KeyMismatch`] if the key was altered,
+    /// for example by changing the tree structure, which the public key does not commit to.
+    pub fn from_bytes_checked(
+        bytes: [u8; SECRET_KEY_SIZE],
+        max_leaves: u64,
+    ) -> Result<Self, Error> {
+        let sk = Self::from_bytes(bytes)?;
+        let seed: [u8; SEED_SIZE] = bytes[..SEED_SIZE].try_into().expect("48 bytes");
+        let (expected, _) = keygen_with_limit(&seed, sk.structure(), max_leaves)?;
+        if expected.0[SEED_SIZE..] != sk.0[SEED_SIZE..] {
+            return Err(Error::KeyMismatch);
+        }
+        Ok(sk)
     }
 
     /// The serialized secret key. Handle with care.

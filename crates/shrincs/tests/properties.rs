@@ -61,14 +61,40 @@ fn depth_zero_is_rejected() {
         let (sk, _) = keygen(&seed(60), Structure::unbalanced(1)).unwrap();
         let mut bytes = sk.to_bytes();
         bytes[64..66].copy_from_slice(&structure.to_bytes());
-        let sk = SecretKey::from_bytes(bytes).unwrap();
-        for state_ctr in [None, Some(0)] {
-            assert_eq!(
-                sign(b"msg", b"", &sk, state_ctr, None),
-                Err(Error::InvalidFxmssStructure)
-            );
-        }
+        assert!(matches!(
+            SecretKey::from_bytes(bytes),
+            Err(Error::InvalidFxmssStructure)
+        ));
+        assert!(matches!(
+            SecretKey::from_bytes_checked(bytes, DEFAULT_MAX_LEAVES),
+            Err(Error::InvalidFxmssStructure)
+        ));
     }
+}
+
+#[test]
+fn checked_import_rejects_tampered_structure() {
+    let (sk, pk) = keygen(&seed(61), Structure::unbalanced(2)).unwrap();
+    let honest = sk.to_bytes();
+    let checked = SecretKey::from_bytes_checked(honest, DEFAULT_MAX_LEAVES).unwrap();
+    assert_eq!(checked.public_key(), pk);
+
+    // The public key does not commit to the structure, so the unchecked import accepts this.
+    let mut tampered = honest;
+    tampered[65] = 3;
+    let unchecked = SecretKey::from_bytes(tampered).unwrap();
+    assert_eq!(unchecked.public_key(), pk);
+    assert!(matches!(
+        SecretKey::from_bytes_checked(tampered, DEFAULT_MAX_LEAVES),
+        Err(Error::KeyMismatch)
+    ));
+
+    let mut tampered = honest;
+    tampered[64] = 1;
+    assert!(matches!(
+        SecretKey::from_bytes_checked(tampered, DEFAULT_MAX_LEAVES),
+        Err(Error::KeyMismatch)
+    ));
 }
 
 #[test]
