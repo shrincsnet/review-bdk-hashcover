@@ -19,6 +19,9 @@ pub enum SignError<E> {
     State(E),
     /// SHRINCS signing failed.
     Shrincs(bdk_shrincs::Error),
+    /// More than one committed leaf of this input contains the signer's key. Nothing was signed
+    /// and no counter was consumed.
+    AmbiguousLeaves(usize),
 }
 
 impl<E: fmt::Display> fmt::Display for SignError<E> {
@@ -27,6 +30,10 @@ impl<E: fmt::Display> fmt::Display for SignError<E> {
             Self::Sighash(e) => write!(f, "cannot compute the signature message: {e}"),
             Self::State(e) => write!(f, "SHRINCS state store error: {e}"),
             Self::Shrincs(e) => write!(f, "SHRINCS signing error: {e}"),
+            Self::AmbiguousLeaves(i) => write!(
+                f,
+                "input {i} has more than one committed leaf with this SHRINCS key"
+            ),
         }
     }
 }
@@ -196,5 +203,18 @@ impl<S: StateStore> ShrincsSigner<S> {
             self.max_leaves,
         )
         .map_err(SignError::Shrincs)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn ambiguous_leaves_error_names_the_input() {
+        let err: SignError<core::convert::Infallible> = SignError::AmbiguousLeaves(3);
+        let msg = format!("{err}");
+        assert!(msg.contains("input 3"));
+        assert!(msg.contains("more than one committed leaf"));
     }
 }
