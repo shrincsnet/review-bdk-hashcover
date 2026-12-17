@@ -50,8 +50,10 @@ fn parse_vectors(raw: &str) -> Vec<Vector> {
         i += 1;
         let (mut pubkey, mut msg, mut ctx, mut sig, mut valid, mut comment) =
             (None, None, None, None, None, None);
+        let mut seen_keys = std::collections::HashSet::new();
         loop {
             let key = read_str(&mut i);
+            assert!(seen_keys.insert(key.clone()), "duplicate key {key}");
             skip_ws(&mut i);
             assert_eq!(b[i], b':');
             i += 1;
@@ -98,12 +100,21 @@ fn parse_vectors(raw: &str) -> Vec<Vector> {
             i += 1;
         }
     }
+    i += 1;
+    skip_ws(&mut i);
+    assert_eq!(i, b.len(), "trailing data after vectors array");
     out
 }
 
 #[test]
 fn node_vectors_give_the_same_verdict() {
-    let entries = parse_vectors(include_str!("data/shrincs_vectors.json"));
+    let raw = include_str!("data/shrincs_vectors.json");
+    let entries = parse_vectors(raw);
+    assert_eq!(
+        entries.len(),
+        raw.matches("\"pubkey\"").count(),
+        "parsed entry count must match the number of pubkey fields in the file"
+    );
     assert_eq!(entries.len(), 41, "expected 41 vectors");
     let valid_count = entries.iter().filter(|e| e.valid).count();
     assert_eq!(valid_count, 29, "expected 29 valid vectors");
