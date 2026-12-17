@@ -32,6 +32,8 @@ fn main() -> anyhow::Result<()> {
     let mut psbt = builder.finish()?;
 
     // 2. Check the PSBT before signing.
+    // Note: do not use `TxBuilder::only_witness_utxo` together with `check_prevouts`; it omits
+    // `non_witness_utxo` for segwit v0 inputs, which `check_prevouts` needs to verify amounts.
     // Equivalent to SignOptions::trust_witness_utxo: false.
     check_prevouts(&wallet, &psbt)?;
     // Equivalent to SignOptions::allow_all_sighashes: false.
@@ -53,6 +55,9 @@ fn main() -> anyhow::Result<()> {
 /// Verifies prevouts using `non_witness_utxo` or wallet-held Taproot parents.
 ///
 /// Why needed: A PSBT creator can falsify input amounts to hide excessive fees.
+///
+/// Segwit v0 inputs must carry `non_witness_utxo`. PSBTs built with
+/// `TxBuilder::only_witness_utxo` omit it, so they cannot pass this check.
 fn check_prevouts(wallet: &Wallet, psbt: &Psbt) -> anyhow::Result<()> {
     let inputs = psbt.inputs.iter().zip(&psbt.unsigned_tx.input);
 
@@ -116,7 +121,11 @@ fn check_input_amount(
             .get_tx(outpoint.txid)
             .and_then(|parent| parent.output.get(vout).cloned())
             .filter(|prevout| prevout.script_pubkey.is_p2tr())
-            .with_context(|| format!("input {i}: missing non_witness_utxo"))?,
+            .with_context(|| {
+                format!(
+                    "input {i}: missing non_witness_utxo (needed to verify the amount; segwit v0 inputs lose it when only_witness_utxo is set)"
+                )
+            })?,
     };
     if let Some(witness_utxo) = &input.witness_utxo {
         anyhow::ensure!(
@@ -230,7 +239,7 @@ mod tests {
             missing.inputs[segwit_v0_index].non_witness_utxo = None;
             assert_eq!(
                 check_prevouts(&wallet, &missing).unwrap_err().to_string(),
-                format!("input {segwit_v0_index}: missing non_witness_utxo")
+                format!("input {segwit_v0_index}: missing non_witness_utxo (needed to verify the amount; segwit v0 inputs lose it when only_witness_utxo is set)")
             );
 
             let mut understated = psbt.clone();
@@ -256,7 +265,7 @@ mod tests {
             );
             assert_eq!(
                 check_prevouts(&unknown, &psbt).unwrap_err().to_string(),
-                format!("input {taproot_index}: missing non_witness_utxo")
+                format!("input {taproot_index}: missing non_witness_utxo (needed to verify the amount; segwit v0 inputs lose it when only_witness_utxo is set)")
             );
             check_prevouts(&wallet, &psbt).unwrap();
         }
@@ -327,6 +336,32 @@ mod tests {
                 format!("input {index}: missing witness_utxo")
             );
         }
+    }
+
+    #[test]
+    fn test_check_prevouts_only_witness_utxo_segwit_v0() {
+        let (mut wallet, _) = get_funded_wallet_single(get_test_wpkh());
+        let recipient = wallet.next_unused_address(KeychainKind::External);
+
+        // Without `only_witness_utxo` the parent transaction is attached and the check passes.
+        let mut builder = wallet.build_tx();
+        builder.drain_to(recipient.script_pubkey()).drain_wallet();
+        let full = builder.finish().unwrap();
+        assert!(full.inputs[0].non_witness_utxo.is_some());
+        check_prevouts(&wallet, &full).unwrap();
+
+        // With `only_witness_utxo` the parent is omitted and the check reports why.
+        let mut builder = wallet.build_tx();
+        builder
+            .drain_to(recipient.script_pubkey())
+            .drain_wallet()
+            .only_witness_utxo();
+        let slim = builder.finish().unwrap();
+        assert!(slim.inputs[0].non_witness_utxo.is_none());
+        assert_eq!(
+            check_prevouts(&wallet, &slim).unwrap_err().to_string(),
+            "input 0: missing non_witness_utxo (needed to verify the amount; segwit v0 inputs lose it when only_witness_utxo is set)"
+        );
     }
 
     #[test]
