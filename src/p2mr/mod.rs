@@ -39,6 +39,14 @@
 //!
 //! [`verify_finalized_psbt_input`] checks the result against hashcover's rules.
 //!
+//! # Trust in prevouts
+//!
+//! The verifiers check a spend relative to the previous outputs they are given. They do not
+//! authenticate those outputs: [`verify_p2mr_input`] uses the prevouts its caller supplies, and
+//! [`verify_finalized_psbt_input`] takes them from the PSBT (`witness_utxo`, or a
+//! `non_witness_utxo` whose txid matches). For a verdict grounded in the chain, pass prevouts you
+//! trust (for example from your own transaction graph) to [`verify_p2mr_input`].
+//!
 //! [BIP 360]: https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki
 //! [SHRINCS]: https://github.com/SHRINCS/shrincs-bip
 
@@ -487,6 +495,9 @@ pub enum VerifyError {
     NotP2mr,
     /// The input is not finalized.
     NotFinalized,
+    /// The input has a non-empty `scriptSig`, which consensus rejects for a native witness
+    /// program spend.
+    NonEmptyScriptSig,
     /// The witness has fewer than two elements.
     WitnessTooShort,
     /// The witness has an annex, which this crate does not evaluate.
@@ -531,6 +542,7 @@ impl fmt::Display for VerifyError {
             Self::Sighash(e) => write!(f, "{e}"),
             Self::NotP2mr => f.write_str("the spent output is not a P2MR output"),
             Self::NotFinalized => f.write_str("the input is not finalized"),
+            Self::NonEmptyScriptSig => f.write_str("the input has a non-empty scriptSig"),
             Self::WitnessTooShort => f.write_str("the witness has fewer than two elements"),
             Self::AnnexUnsupported => f.write_str("witnesses with an annex are not supported"),
             Self::InvalidCommitment => {
@@ -590,7 +602,13 @@ pub struct P2mrSpend {
 
 /// Verifies input `input_index` of `tx` as a P2MR spend under hashcover's rules.
 ///
-/// `prevouts` are the outputs spent by all inputs of `tx`, in order.
+/// `prevouts` are the outputs spent by all inputs of `tx`, in order. They are supplied by the
+/// caller and are not authenticated: the verdict is only as trustworthy as they are, so pass
+/// prevouts you trust to get a chain-grounded result.
+///
+/// A non-empty `scriptSig` is rejected with [`VerifyError::NonEmptyScriptSig`], as consensus
+/// does, since the signature message does not commit to it.
+///
 ///
 /// Only the leaf templates of [`MrLeaf`] are evaluated: any other script gives
 /// [`VerifyError::UnsupportedScript`]. Checks follow the node's order: commitment, script
@@ -611,6 +629,9 @@ pub fn verify_p2mr_input(
         .ok_or(SighashError::MissingPrevout(input_index))?;
     if !is_p2mr(&prevout.script_pubkey) {
         return Err(VerifyError::NotP2mr);
+    }
+    if !txin.script_sig.is_empty() {
+        return Err(VerifyError::NonEmptyScriptSig);
     }
 
     let items: Vec<&[u8]> = txin.witness.iter().collect();
@@ -707,6 +728,12 @@ pub fn verify_p2mr_input(
 }
 
 /// Verifies a finalized input of `psbt` as a P2MR spend. See [`verify_p2mr_input`].
+///
+/// The prevouts are taken from the PSBT (`witness_utxo` as given, or a `non_witness_utxo` whose
+/// txid matches) and are not authenticated, so the verdict is relative to what the PSBT claims.
+/// For a chain-grounded verdict, call [`verify_p2mr_input`] with trusted prevouts instead.
+///
+/// A non-empty `final_script_sig` is rejected with [`VerifyError::NonEmptyScriptSig`].
 pub fn verify_finalized_psbt_input(
     psbt: &Psbt,
     input_index: usize,
@@ -719,11 +746,17 @@ pub fn verify_finalized_psbt_input(
         .final_script_witness
         .clone()
         .ok_or(VerifyError::NotFinalized)?;
+    let script_sig = psbt.inputs[input_index]
+        .final_script_sig
+        .clone()
+        .unwrap_or_default();
     let mut tx = psbt.unsigned_tx.clone();
-    tx.input
+    let txin = tx
+        .input
         .get_mut(input_index)
-        .ok_or(SighashError::InputIndexOutOfRange(input_index))?
-        .witness = witness;
+        .ok_or(SighashError::InputIndexOutOfRange(input_index))?;
+    txin.witness = witness;
+    txin.script_sig = script_sig;
     verify_p2mr_input(&tx, input_index, &prevouts)
 }
 
