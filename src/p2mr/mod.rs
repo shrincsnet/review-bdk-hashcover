@@ -175,11 +175,35 @@ pub fn p2mr_sighash<T: core::borrow::Borrow<TxOut>>(
     key: &MrKey,
     sighash_type: TapSighashType,
 ) -> Result<bitcoin::TapSighash, SighashError> {
-    if input_index >= tx.input.len() {
+    p2mr_sighash_with_cache(
+        &mut SighashCache::new(tx),
+        input_index,
+        prevouts,
+        leaf_hash,
+        key,
+        sighash_type,
+    )
+}
+
+/// Like [`p2mr_sighash`], but uses the caller's [`SighashCache`] so that the hashes shared by all
+/// inputs of one transaction are computed once and reused across inputs, leaves and keys.
+pub fn p2mr_sighash_with_cache<R, T>(
+    cache: &mut SighashCache<R>,
+    input_index: usize,
+    prevouts: &Prevouts<T>,
+    leaf_hash: TapLeafHash,
+    key: &MrKey,
+    sighash_type: TapSighashType,
+) -> Result<bitcoin::TapSighash, SighashError>
+where
+    R: core::borrow::Borrow<Transaction>,
+    T: core::borrow::Borrow<TxOut>,
+{
+    if input_index >= cache.transaction().input.len() {
         return Err(SighashError::InputIndexOutOfRange(input_index));
     }
     let mut data = Vec::with_capacity(256);
-    SighashCache::new(tx)
+    cache
         .taproot_encode_signing_data_to(
             &mut data,
             input_index,
@@ -271,11 +295,21 @@ where
 {
     let verify_secp = Secp256k1::verification_only();
     let mut signed = Vec::new();
+    // One cache per transaction and one list of spent outputs, shared by every input, leaf and
+    // key. The spent outputs are only looked up once an input actually needs signing.
+    let tx = psbt.unsigned_tx.clone();
+    let mut cache = SighashCache::new(&tx);
+    let mut cached_prevouts: Option<Vec<TxOut>> = None;
     for input_index in 0..psbt.inputs.len().min(psbt.unsigned_tx.input.len()) {
         if is_finalized(psbt, input_index) || !has_leaves(psbt, input_index) {
             continue;
         }
-        let prevouts = psbt_prevouts(psbt)?;
+        if cached_prevouts.is_none() {
+            cached_prevouts = Some(psbt_prevouts(psbt)?);
+        }
+        let prevouts: &[TxOut] = cached_prevouts
+            .as_deref()
+            .expect("the spent outputs were just computed");
         let sighash_type = psbt_sighash_type(psbt, input_index)?;
         for InputLeaf { leaf, leaf_hash } in input_leaves(psbt, input_index, &prevouts[input_index])
         {
@@ -283,10 +317,10 @@ where
                 let Some(mut key_data) = match_key(&psbt.inputs[input_index], key) else {
                     continue;
                 };
-                let message = p2mr_sighash(
-                    &psbt.unsigned_tx,
+                let message = p2mr_sighash_with_cache(
+                    &mut cache,
                     input_index,
-                    &Prevouts::All(&prevouts),
+                    &Prevouts::All(prevouts),
                     leaf_hash,
                     key,
                     sighash_type,
@@ -643,6 +677,7 @@ pub fn verify_p2mr_input(
 
     let mut sigops_budget = 50 + bitcoin::consensus::encode::serialize(&txin.witness).len() as i64;
     let all_prevouts = Prevouts::All(prevouts);
+    let mut cache = SighashCache::new(tx);
     let secp = Secp256k1::verification_only();
     let mut signed = Vec::with_capacity(leaf.keys().len());
     let mut shrincs_signatures = Vec::new();
@@ -668,7 +703,14 @@ pub fn verify_p2mr_input(
             return Err(VerifyError::SigopsBudgetExceeded);
         }
         let sighash = |sighash_type| {
-            p2mr_sighash(tx, input_index, &all_prevouts, leaf_hash, key, sighash_type)
+            p2mr_sighash_with_cache(
+                &mut cache,
+                input_index,
+                &all_prevouts,
+                leaf_hash,
+                key,
+                sighash_type,
+            )
                 .ok()
                 .map(|sighash| sighash.to_byte_array())
         };

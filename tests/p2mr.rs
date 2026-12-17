@@ -664,6 +664,111 @@ fn multi_address_wallet_rotates_addresses_and_signs_with_xpriv() {
     );
 }
 
+fn assert_ecc_sigs_verify_and_differ(psbt: &Psbt, signed: &[p2mr::P2mrSigned]) {
+    use bdk_wallet::bitcoin::secp256k1::{Message, schnorr::Signature};
+
+    let secp = Secp256k1::new();
+    let prevouts: Vec<TxOut> = psbt
+        .inputs
+        .iter()
+        .map(|input| input.witness_utxo.clone().unwrap())
+        .collect();
+    let mut sigs: Vec<Vec<u8>> = Vec::new();
+    for s in signed {
+        let sig = psbt.inputs[s.input_index]
+            .proprietary
+            .get(&s.key.psbt_sig_key(&s.leaf_hash))
+            .expect("signature stored in the PSBT")
+            .clone();
+        assert_eq!(sig.len(), 64);
+        let MrKey::Ecc(pk) = s.key else {
+            panic!("expected an ECC key");
+        };
+        let message = p2mr::p2mr_sighash(
+            &psbt.unsigned_tx,
+            s.input_index,
+            &Prevouts::All(&prevouts),
+            s.leaf_hash,
+            &s.key,
+            TapSighashType::Default,
+        )
+        .unwrap();
+        secp.verify_schnorr(
+            &Signature::from_slice(&sig).unwrap(),
+            &Message::from_digest(message.to_byte_array()),
+            &pk,
+        )
+        .expect("signature is valid for its own input and leaf");
+        sigs.push(sig);
+    }
+    for i in 0..sigs.len() {
+        for j in (i + 1)..sigs.len() {
+            assert_ne!(sigs[i], sigs[j]);
+            // The nonce part (first 32 bytes) must differ too.
+            assert_ne!(sigs[i][..32], sigs[j][..32]);
+        }
+    }
+}
+
+#[test]
+fn one_ecc_key_signs_two_inputs_in_one_call_with_distinct_signatures() {
+    let (mut wallet, ecc, _) = setup_wallet(5);
+    let spk = wallet.peek_address(KeychainKind::External, 0).script_pubkey();
+    let second_funding = Transaction {
+        version: transaction::Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(
+                bdk_wallet::bitcoin::Txid::from_byte_array([0x77; 32]),
+                0,
+            ),
+            ..Default::default()
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(60_000),
+            script_pubkey: spk,
+        }],
+    };
+    wallet.apply_unconfirmed_txs([(second_funding, 100)]);
+    let outpoints: Vec<OutPoint> = wallet.list_unspent().map(|u| u.outpoint).collect();
+    assert_eq!(outpoints.len(), 2);
+
+    let recipient = ScriptBuf::from_hex("0014c692ecf13534982a9a2834565cbd37add8027140").unwrap();
+    let mut builder = wallet.build_tx();
+    builder
+        .manually_selected_only()
+        .add_recipient(recipient, Amount::from_sat(20_000))
+        .p2mr_ecc_spend()
+        .fee_rate(FeeRate::from_sat_per_vb(5).unwrap());
+    for outpoint in outpoints {
+        builder.add_utxo(outpoint).unwrap();
+    }
+    let mut psbt = builder.finish().unwrap();
+    assert_eq!(psbt.inputs.len(), 2);
+
+    let signed = p2mr::sign_ecc(&mut psbt, &ecc, &[7; 32]).unwrap();
+    assert_eq!(signed.len(), 2);
+    assert_ne!(signed[0].input_index, signed[1].input_index);
+    assert_eq!(signed[0].key, signed[1].key);
+    assert_ecc_sigs_verify_and_differ(&psbt, &signed);
+}
+
+#[test]
+fn one_ecc_key_in_two_leaves_signs_in_one_call_with_distinct_signatures() {
+    let (ecc, _) = test_keys(6);
+    let a = ecc.x_only_public_key().0;
+    let b = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    let desc = format!("mr({{pk_mr({a}),multi_mr(2,{a},{b})}})");
+    let (mut wallet, _) = get_funded_wallet_single(&desc);
+    let mut psbt = build_payment(&mut wallet, FeeRate::from_sat_per_vb(5).unwrap(), true, None);
+    assert_eq!(psbt.inputs.len(), 1);
+
+    let signed = p2mr::sign_ecc(&mut psbt, &ecc, &[7; 32]).unwrap();
+    assert_eq!(signed.len(), 2);
+    assert_ne!(signed[0].leaf_hash, signed[1].leaf_hash);
+    assert_ecc_sigs_verify_and_differ(&psbt, &signed);
+}
+
 #[test]
 fn wallet_accepts_two_ecc_keys_in_one_multi_mr_leaf() {
     use bdk_wallet::bitcoin::Network;
