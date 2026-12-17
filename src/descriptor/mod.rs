@@ -324,6 +324,31 @@ pub(crate) fn check_wallet_descriptor(
         return Err(DescriptorError::HardenedDerivationXpub);
     }
 
+    // Extended keys store their depth in a single byte, so a key whose derivation (including one
+    // step for a wildcard) would go past depth 255 can never be derived. Reject it here rather
+    // than panicking later when deriving a script.
+    let descriptor_exceeds_max_depth = descriptor.for_any_key(|k| {
+        if let DescriptorPublicKey::XPub(DescriptorXKey {
+            xkey,
+            derivation_path,
+            wildcard,
+            ..
+        }) = k
+        {
+            let steps = derivation_path.len() + usize::from(*wildcard != Wildcard::None);
+            return usize::from(xkey.depth) + steps > usize::from(u8::MAX);
+        }
+
+        false
+    });
+    if descriptor_exceeds_max_depth {
+        return Err(DescriptorError::Miniscript(
+            miniscript::Error::BadDescriptor(
+                "descriptor key would derive past the maximum BIP 32 depth of 255".to_string(),
+            ),
+        ));
+    }
+
     if descriptor.is_multipath() {
         return Err(DescriptorError::Miniscript(
             miniscript::Error::BadDescriptor(
@@ -774,6 +799,52 @@ mod test {
                 .map(|key| key.to_public(&secp).unwrap()),
             Some(desc_pubkey)
         );
+    }
+
+    fn depth_test_descriptor(depth: u8, path: &str, wildcard: Wildcard) -> ExtendedDescriptor {
+        let secp = Secp256k1::new();
+        let xprv = bip32::Xpriv::from_str("xprv9s21ZrQH143K3c3gF1DUWpWNr2SG2XrG8oYPpqYh7hoWsJy9NjabErnzriJPpnGHyKz5NgdXmq1KVbqS1r4NXdCoKitWg5e86zqXHa8kxyB").unwrap();
+        let mut xpub = bip32::Xpub::from_priv(&secp, &xprv);
+        xpub.depth = depth;
+        let key = DescriptorPublicKey::XPub(DescriptorXKey {
+            xkey: xpub,
+            origin: None,
+            derivation_path: bip32::DerivationPath::from_str(path).unwrap(),
+            wildcard,
+        });
+        Descriptor::new_wpkh(key).unwrap()
+    }
+
+    #[test]
+    fn test_check_wallet_descriptor_rejects_depth_overflow() {
+        // Depth 255 plus one derivation step.
+        let desc = depth_test_descriptor(255, "m/0", Wildcard::None);
+        assert!(check_wallet_descriptor(&desc).is_err());
+
+        // Depth 255 plus a wildcard.
+        let desc = depth_test_descriptor(255, "m", Wildcard::Unhardened);
+        assert!(check_wallet_descriptor(&desc).is_err());
+
+        // Depth 254 plus one step and a wildcard.
+        let desc = depth_test_descriptor(254, "m/0", Wildcard::Unhardened);
+        assert!(check_wallet_descriptor(&desc).is_err());
+
+        // Exactly reaching depth 255 is fine.
+        let desc = depth_test_descriptor(254, "m/0", Wildcard::None);
+        assert!(check_wallet_descriptor(&desc).is_ok());
+        let desc = depth_test_descriptor(254, "m", Wildcard::Unhardened);
+        assert!(check_wallet_descriptor(&desc).is_ok());
+    }
+
+    #[test]
+    fn test_wallet_create_rejects_depth_overflow() {
+        use crate::Wallet;
+
+        let desc = depth_test_descriptor(255, "m/0", Wildcard::None);
+        let res = Wallet::create(desc.clone(), desc)
+            .network(bitcoin::Network::Bitcoin)
+            .create_wallet_no_persist();
+        assert!(res.is_err());
     }
 
     // test IntoWalletDescriptor trait from &str with and without checksum appended
