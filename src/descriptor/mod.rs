@@ -509,10 +509,9 @@ impl DescriptorMeta for ExtendedDescriptor {
             false
         });
 
-        path_found.map(|path| {
-            self.at_derivation_index(path)
-                .expect("We ignore hardened wildcards")
-        })
+        // Derivation can fail (e.g. hardened wildcard, or derived keys that collide in a
+        // multi-key leaf); treat that as "no match" instead of panicking.
+        path_found.and_then(|path| self.at_derivation_index(path).ok())
     }
 
     fn derive_from_hd_keypaths(
@@ -564,7 +563,7 @@ impl DescriptorMeta for ExtendedDescriptor {
             return None;
         }
 
-        let descriptor = self.at_derivation_index(0).expect("0 is not hardened");
+        let descriptor = self.at_derivation_index(0).ok()?;
         match descriptor.desc_type() {
             // TODO: add pk() here
             DescriptorType::Pkh
