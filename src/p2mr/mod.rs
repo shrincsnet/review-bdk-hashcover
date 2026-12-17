@@ -727,12 +727,109 @@ pub fn verify_finalized_psbt_input(
     verify_p2mr_input(&tx, input_index, &prevouts)
 }
 
+/// The sighash type which the witness signature `element` of `key` carries: `Default` when the
+/// element has exactly the bare signature size, or the trailing byte when it is one byte longer.
+///
+/// Returns `None` for an empty element, a wrong length, or an invalid or explicit-default
+/// sighash byte.
+fn signature_sighash_type(key: &MrKey, element: &[u8]) -> Option<TapSighashType> {
+    let expected_len = match key {
+        MrKey::Ecc(..) => SECP256K1_SIGNATURE_SIZE,
+        MrKey::Shrincs(..) => bdk_shrincs::signature_len_from_indicator(*element.first()?),
+    };
+    split_sig_and_sighash(element, expected_len).map(|(_, ty)| ty)
+}
+
+/// Checks that every P2MR signature stored in input `input_index` of `psbt` is well formed and
+/// uses the sighash type requested by the input (`SIGHASH_DEFAULT` when unset).
+///
+/// Call this before finalizing the input and before removing the P2MR proprietary fields. A
+/// malformed (for example empty or one-byte) entry, or a signature whose sighash type differs
+/// from the input's, gives [`VerifyError::InvalidSignature`] with the position of the key in
+/// its leaf. Keys without a stored signature are skipped.
+pub fn check_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(), VerifyError> {
+    let prevouts = psbt_prevouts(psbt)?;
+    let expected = psbt_sighash_type(psbt, input_index)?;
+    let prevout = prevouts
+        .get(input_index)
+        .ok_or(SighashError::MissingPrevout(input_index))?;
+    for InputLeaf { leaf, leaf_hash } in input_leaves(psbt, input_index, prevout) {
+        for (i, key) in leaf.keys().iter().enumerate() {
+            let Some(sig) = psbt.inputs[input_index]
+                .proprietary
+                .get(&key.psbt_sig_key(&leaf_hash))
+            else {
+                continue;
+            };
+            match signature_sighash_type(key, sig) {
+                Some(ty) if ty == expected => {}
+                _ => return Err(VerifyError::InvalidSignature(i)),
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod test {
     use bitcoin::taproot::LeafVersion;
     use bitcoin::{Amount, OutPoint, ScriptBuf, TxIn, absolute, transaction};
 
     use super::*;
+
+    fn generator_ecc_key() -> MrKey {
+        MrKey::Ecc(
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+                .parse::<XOnlyPublicKey>()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn ecc_signature_sighash_type_from_length() {
+        let key = generator_ecc_key();
+        assert_eq!(
+            signature_sighash_type(&key, &[1u8; 64]),
+            Some(TapSighashType::Default)
+        );
+        let mut with_type = vec![1u8; 64];
+        with_type.push(0x82);
+        assert_eq!(
+            signature_sighash_type(&key, &with_type),
+            Some(TapSighashType::NonePlusAnyoneCanPay)
+        );
+        // An explicit SIGHASH_DEFAULT byte is not allowed.
+        let mut explicit_default = vec![1u8; 64];
+        explicit_default.push(0x00);
+        assert_eq!(signature_sighash_type(&key, &explicit_default), None);
+    }
+
+    #[test]
+    fn corrupt_short_signature_entries_have_no_sighash_type() {
+        let key = generator_ecc_key();
+        assert_eq!(signature_sighash_type(&key, &[]), None);
+        assert_eq!(signature_sighash_type(&key, &[0x01]), None);
+        assert_eq!(signature_sighash_type(&key, &[1u8; 63]), None);
+    }
+
+    #[test]
+    fn check_input_signatures_accepts_input_without_p2mr_leaves() {
+        let tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(5),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(10),
+            script_pubkey: ScriptBuf::new(),
+        });
+        assert_eq!(check_input_signatures(&psbt, 0), Ok(()));
+    }
 
     #[test]
     fn key_version_zero_matches_bip342_and_shrincs_uses_three() {
