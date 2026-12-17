@@ -254,7 +254,12 @@ mod file {
         /// on purpose: whether the counter was consumed is unknown. Removing the lock file by hand
         /// is only safe after [marking the key exhausted](StateStore::mark_exhausted) (which takes
         /// no lock and writes a permanent marker that survives any late writer) or after making
-        /// sure no signature was released.
+        /// sure no signature was released. Always mark the key exhausted _before_ removing a lock
+        /// by hand: a call that is stalled while holding the old lock may still be running, and
+        /// marking the key exhausted is what stops it from handing out a counter.
+        ///
+        /// A lock guard only removes the lock file if the file still holds the guard's own token,
+        /// so a guard that outlives a manual removal never deletes a newer lock.
         Locked(PathBuf),
         /// The state file does not have the expected content.
         Corrupt(PathBuf),
@@ -302,11 +307,53 @@ mod file {
         dir: PathBuf,
     }
 
-    struct Lock(PathBuf);
+    /// A held lock. The lock file contains a unique token, and the file is only removed on drop if
+    /// it still contains that token, so a lock file which was removed and replaced by someone else
+    /// is left alone.
+    pub(super) struct Lock {
+        path: PathBuf,
+        token: String,
+    }
 
     impl Drop for Lock {
         fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
+            if fs::read_to_string(&self.path).is_ok_and(|content| content == self.token) {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    fn new_lock_token() -> String {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut parts = [0u64; 2];
+        for part in parts.iter_mut() {
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write_u32(std::process::id());
+            hasher.write_u64(sequence);
+            *part = hasher.finish();
+        }
+        format!("shrincs-lock {:016x}{:016x}\n", parts[0], parts[1])
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        /// Test-only hook run right before `reserve` or `resume` re-checks the exhausted marker.
+        pub(super) static BEFORE_RETURN: core::cell::RefCell<Option<std::boxed::Box<dyn FnOnce()>>> =
+            core::cell::RefCell::new(None);
+    }
+
+    fn run_before_return_hook() {
+        #[cfg(test)]
+        {
+            let hook = BEFORE_RETURN.with(|h| h.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook();
+            }
         }
     }
 
@@ -323,10 +370,18 @@ mod file {
             self.dir.join(format!("{key}.{extension}"))
         }
 
-        fn lock(&self, key: &PublicKey) -> Result<Lock, FileStateStoreError> {
+        pub(super) fn lock(&self, key: &PublicKey) -> Result<Lock, FileStateStoreError> {
             let path = self.path(key, "lock");
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => Ok(Lock(path)),
+                Ok(mut file) => {
+                    let token = new_lock_token();
+                    if let Err(e) = file.write_all(token.as_bytes()) {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(e.into());
+                    }
+                    Ok(Lock { path, token })
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     Err(FileStateStoreError::Locked(path))
                 }
@@ -408,12 +463,20 @@ mod file {
                 core::mem::forget(lock);
                 return Err(e);
             }
+            run_before_return_hook();
+            // `mark_exhausted` takes no lock, so a marker may have appeared since the state was
+            // read. It wins: do not hand out the counter.
+            if counter.is_some() && self.path(key, "exhausted").try_exists()? {
+                return Ok(None);
+            }
             Ok(counter)
         }
 
         fn mark_exhausted(&mut self, key: &PublicKey) -> Result<(), Self::Error> {
             // Deliberately ignores the lock: exhausting a key is always safe, and the marker
-            // cannot be overwritten by a late writer.
+            // cannot be overwritten by a late writer. Because it takes no lock it cannot cancel
+            // a `reserve` or `resume` that is already in flight; those re-check the marker just
+            // before returning, but a counter already returned to a caller stays valid.
             let marker = self.path(key, "exhausted");
             let mut file = File::create(&marker)?;
             file.write_all(b"exhausted\n")?;
@@ -438,6 +501,10 @@ mod file {
                     core::mem::forget(lock);
                     return Err(e);
                 }
+            }
+            run_before_return_hook();
+            if self.path(key, "exhausted").try_exists()? {
+                return Ok(KeyState::Exhausted);
             }
             Ok(next_state)
         }
@@ -589,6 +656,73 @@ mod test {
                 Err(FileStateStoreError::Corrupt(_))
             ));
         }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn lock_drop_leaves_replacement_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStateStore::open(dir.path()).unwrap();
+        let k = key(40);
+        let lock_path = dir.path().join(format!("{k}.lock"));
+
+        // A guard removes its own lock file.
+        let guard = store.lock(&k).unwrap();
+        assert!(lock_path.exists());
+        drop(guard);
+        assert!(!lock_path.exists());
+
+        // After the lock was removed and replaced, the old guard must not remove the new one.
+        let guard = store.lock(&k).unwrap();
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::write(&lock_path, b"replacement").unwrap();
+        drop(guard);
+        assert_eq!(std::fs::read(&lock_path).unwrap(), b"replacement");
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn reserve_rechecks_exhausted_marker_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = FileStateStore::open(dir.path()).unwrap();
+        let k = key(41);
+        let structure = Structure::balanced(4).unwrap();
+        store.register(&k).unwrap();
+
+        let hook_dir = dir.path().to_path_buf();
+        let hook: std::boxed::Box<dyn FnOnce()> = std::boxed::Box::new(move || {
+            FileStateStore::open(&hook_dir)
+                .unwrap()
+                .mark_exhausted(&k)
+                .unwrap();
+        });
+        super::file::BEFORE_RETURN.with(|h| *h.borrow_mut() = Some(hook));
+
+        // The marker appears after the state was read: no counter may be returned.
+        assert_eq!(store.reserve(&k, structure).unwrap(), None);
+        assert_eq!(store.state(&k).unwrap(), Some(KeyState::Exhausted));
+        assert_eq!(store.reserve(&k, structure).unwrap(), None);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn resume_rechecks_exhausted_marker_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = FileStateStore::open(dir.path()).unwrap();
+        let k = key(42);
+        let structure = Structure::balanced(4).unwrap();
+
+        let hook_dir = dir.path().to_path_buf();
+        let hook: std::boxed::Box<dyn FnOnce()> = std::boxed::Box::new(move || {
+            FileStateStore::open(&hook_dir)
+                .unwrap()
+                .mark_exhausted(&k)
+                .unwrap();
+        });
+        super::file::BEFORE_RETURN.with(|h| *h.borrow_mut() = Some(hook));
+
+        assert_eq!(store.resume(&k, structure, 1).unwrap(), KeyState::Exhausted);
+        assert_eq!(store.reserve(&k, structure).unwrap(), None);
     }
 
     fn exercise_resume<S: StateStore>(mut store: S) {
