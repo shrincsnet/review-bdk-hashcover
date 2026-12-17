@@ -304,6 +304,97 @@ mod file {
 
     struct Lock(PathBuf);
 
+    fn not_regular(path: &Path) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        )
+    }
+
+    #[cfg(unix)]
+    fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+
+    #[cfg(not(unix))]
+    fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
+        true
+    }
+
+    /// Opens an existing regular file for reading without following a symlink at `path`.
+    ///
+    /// The path must not be a symlink, and the opened file must be the very file that was
+    /// checked and a regular file.
+    fn open_regular(path: &Path) -> io::Result<File> {
+        let before = fs::symlink_metadata(path)?;
+        if !before.file_type().is_file() {
+            return Err(not_regular(path));
+        }
+        let file = File::open(path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() || !same_file(&before, &opened) {
+            return Err(not_regular(path));
+        }
+        Ok(file)
+    }
+
+    /// Fails if something other than a regular file already sits at `path`.
+    fn ensure_regular_or_absent(path: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => Ok(()),
+            Ok(_) => Err(not_regular(path)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Options for creating a new file exclusively (never following a symlink at the path).
+    fn create_new_options() -> OpenOptions {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+    }
+
+    fn random_token() -> u64 {
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            hasher.write_u128(d.as_nanos());
+        }
+        hasher.finish()
+    }
+
+    /// Creates the directory with mode 0700 if needed, and makes sure an existing directory is
+    /// not writable by group or others.
+    #[cfg(unix)]
+    fn prepare_dir(dir: &Path) -> io::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let mode = fs::metadata(dir)?.permissions().mode();
+        if mode & 0o022 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o7777 & !0o022))?;
+            if fs::metadata(dir)?.permissions().mode() & 0o022 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "SHRINCS state directory is writable by group or others",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn prepare_dir(dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)
+    }
+
     impl Drop for Lock {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
@@ -313,10 +404,26 @@ mod file {
     impl FileStateStore {
         /// Opens the store in `dir`, creating the directory if it does not exist.
         pub fn open(dir: impl AsRef<Path>) -> Result<Self, FileStateStoreError> {
-            fs::create_dir_all(dir.as_ref())?;
+            prepare_dir(dir.as_ref())?;
             Ok(Self {
                 dir: dir.as_ref().to_path_buf(),
             })
+        }
+
+        /// Creates a new temporary file with a random name, failing if the name is taken.
+        fn create_temp(&self, key: &PublicKey) -> io::Result<(File, PathBuf)> {
+            for _ in 0..16 {
+                let path = self.path(key, &format!("{:016x}.tmp", random_token()));
+                match create_new_options().open(&path) {
+                    Ok(file) => return Ok((file, path)),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not create a unique temporary state file",
+            ))
         }
 
         fn path(&self, key: &PublicKey, extension: &str) -> PathBuf {
@@ -335,12 +442,14 @@ mod file {
         }
 
         fn read(&self, key: &PublicKey) -> Result<Option<KeyState>, FileStateStoreError> {
-            if self.path(key, "exhausted").try_exists()? {
-                return Ok(Some(KeyState::Exhausted));
+            match open_regular(&self.path(key, "exhausted")) {
+                Ok(_) => return Ok(Some(KeyState::Exhausted)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
             let path = self.path(key, "state");
             let mut bytes = Vec::new();
-            match File::open(&path) {
+            match open_regular(&path) {
                 Ok(mut file) => {
                     file.read_to_end(&mut bytes)?;
                 }
@@ -360,14 +469,20 @@ mod file {
             key: &PublicKey,
             state: KeyState,
         ) -> Result<(), FileStateStoreError> {
-            let tmp = self.path(key, "tmp");
             let path = self.path(key, "state");
             let content = format_record(key, state);
-            let mut file = File::create(&tmp)?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
+            let (mut file, tmp) = self.create_temp(key)?;
+            let result = (|| -> io::Result<()> {
+                file.write_all(content.as_bytes())?;
+                file.sync_all()?;
+                ensure_regular_or_absent(&path)?;
+                fs::rename(&tmp, &path)
+            })();
             drop(file);
-            fs::rename(&tmp, &path)?;
+            if let Err(e) = result {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
             // Make the rename itself durable.
             File::open(&self.dir)?.sync_all()?;
             Ok(())
@@ -415,10 +530,17 @@ mod file {
             // Deliberately ignores the lock: exhausting a key is always safe, and the marker
             // cannot be overwritten by a late writer.
             let marker = self.path(key, "exhausted");
-            let mut file = File::create(&marker)?;
-            file.write_all(b"exhausted\n")?;
-            file.sync_all()?;
-            drop(file);
+            match create_new_options().open(&marker) {
+                Ok(mut file) => {
+                    file.write_all(b"exhausted\n")?;
+                    file.sync_all()?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    // Already exhausted, but only if it really is a regular file.
+                    open_regular(&marker)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
             File::open(&self.dir)?.sync_all()?;
             Ok(())
         }
@@ -589,6 +711,72 @@ mod test {
                 Err(FileStateStoreError::Corrupt(_))
             ));
         }
+    }
+
+    #[cfg(all(feature = "std", unix))]
+    #[test]
+    fn state_files_refuse_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut store = FileStateStore::open(dir.path()).unwrap();
+        let structure = Structure::balanced(4).unwrap();
+
+        // A symlink at the state path is refused and never written through.
+        let k = key(40);
+        let target = outside.path().join("target-state");
+        std::fs::write(&target, b"original").unwrap();
+        symlink(&target, dir.path().join(format!("{k}.state"))).unwrap();
+        assert!(store.state(&k).is_err());
+        assert!(store.register(&k).is_err());
+        assert!(store.reserve(&k, structure).is_err());
+        assert!(store.write(&k, KeyState::Next(1)).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        let leftover_tmp = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(leftover_tmp, 0);
+
+        // A symlink at the exhausted path is refused and never written through.
+        let k = key(41);
+        let target = outside.path().join("target-exhausted");
+        std::fs::write(&target, b"original").unwrap();
+        symlink(&target, dir.path().join(format!("{k}.exhausted"))).unwrap();
+        assert!(store.state(&k).is_err());
+        assert!(store.mark_exhausted(&k).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
+        // A dangling symlink at the exhausted path is not followed to create its target.
+        let k = key(42);
+        let target = outside.path().join("missing");
+        symlink(&target, dir.path().join(format!("{k}.exhausted"))).unwrap();
+        assert!(store.mark_exhausted(&k).is_err());
+        assert!(!target.exists());
+    }
+
+    #[cfg(all(feature = "std", unix))]
+    #[test]
+    fn store_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("a/b");
+        FileStateStore::open(&sub).unwrap();
+        let mode = std::fs::metadata(&sub).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        FileStateStore::open(dir.path()).unwrap();
+        let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o022, 0);
     }
 
     fn exercise_resume<S: StateStore>(mut store: S) {
