@@ -131,24 +131,28 @@ impl fmt::Display for SighashError {
 
 impl core::error::Error for SighashError {}
 
-fn psbt_prevouts(psbt: &Psbt) -> Result<Vec<TxOut>, SighashError> {
-    psbt.unsigned_tx
+fn psbt_input_prevout(psbt: &Psbt, i: usize) -> Result<TxOut, SighashError> {
+    let txin = psbt
+        .unsigned_tx
         .input
-        .iter()
-        .enumerate()
-        .map(|(i, txin)| {
-            let input = psbt.inputs.get(i).ok_or(SighashError::MissingPrevout(i))?;
-            if let Some(txout) = &input.witness_utxo {
-                return Ok(txout.clone());
-            }
-            input
-                .non_witness_utxo
-                .as_ref()
-                .filter(|tx| tx.compute_txid() == txin.previous_output.txid)
-                .and_then(|tx| tx.output.get(txin.previous_output.vout as usize))
-                .cloned()
-                .ok_or(SighashError::MissingPrevout(i))
-        })
+        .get(i)
+        .ok_or(SighashError::MissingPrevout(i))?;
+    let input = psbt.inputs.get(i).ok_or(SighashError::MissingPrevout(i))?;
+    if let Some(txout) = &input.witness_utxo {
+        return Ok(txout.clone());
+    }
+    input
+        .non_witness_utxo
+        .as_ref()
+        .filter(|tx| tx.compute_txid() == txin.previous_output.txid)
+        .and_then(|tx| tx.output.get(txin.previous_output.vout as usize))
+        .cloned()
+        .ok_or(SighashError::MissingPrevout(i))
+}
+
+fn psbt_prevouts(psbt: &Psbt) -> Result<Vec<TxOut>, SighashError> {
+    (0..psbt.unsigned_tx.input.len())
+        .map(|i| psbt_input_prevout(psbt, i))
         .collect()
 }
 
@@ -233,11 +237,12 @@ fn input_leaves(psbt: &Psbt, input_index: usize, prevout: &TxOut) -> Vec<InputLe
         .collect()
 }
 
-fn has_leaves(psbt: &Psbt, input_index: usize) -> bool {
-    psbt.inputs[input_index]
-        .proprietary
-        .keys()
-        .any(|key| key.prefix == PSBT_P2MR_PREFIX && key.subtype == PSBT_P2MR_LEAF_SCRIPT_SUBTYPE)
+// Whether `control_block` has the shape of a P2MR control block: the control byte followed by
+// at most `MR_MAX_DEPTH` 32-byte branch hashes.
+fn is_control_block_syntax(control_block: &[u8]) -> bool {
+    control_block.len() % 32 == 1
+        && control_block[0] == P2MR_CONTROL_BYTE as u8
+        && (control_block.len() - 1) / 32 <= MR_MAX_DEPTH as usize
 }
 
 fn is_finalized(psbt: &Psbt, input_index: usize) -> bool {
@@ -272,7 +277,33 @@ where
     let verify_secp = Secp256k1::verification_only();
     let mut signed = Vec::new();
     for input_index in 0..psbt.inputs.len().min(psbt.unsigned_tx.input.len()) {
-        if is_finalized(psbt, input_index) || !has_leaves(psbt, input_index) {
+        if is_finalized(psbt, input_index) {
+            continue;
+        }
+        // Cheap checks first: a marker must have a well-formed control block, a parseable leaf
+        // and a key which the signer matches. Inputs without one are not ours to sign, so they
+        // must not make signing fail for lack of prevouts or because of their sighash type.
+        let has_candidate = psbt.inputs[input_index]
+            .proprietary
+            .iter()
+            .any(|(key, script)| {
+                key.prefix == PSBT_P2MR_PREFIX
+                    && key.subtype == PSBT_P2MR_LEAF_SCRIPT_SUBTYPE
+                    && is_control_block_syntax(&key.key)
+                    && MrLeaf::parse_script(Script::from_bytes(script)).is_some_and(|leaf| {
+                        leaf.keys()
+                            .iter()
+                            .any(|k| match_key(&psbt.inputs[input_index], k).is_some())
+                    })
+            });
+        if !has_candidate {
+            continue;
+        }
+        // Then check this input's own prevout: it must be P2MR and commit to a marked leaf.
+        let own_prevout = psbt_input_prevout(psbt, input_index)?;
+        if !is_p2mr(&own_prevout.script_pubkey)
+            || input_leaves(psbt, input_index, &own_prevout).is_empty()
+        {
             continue;
         }
         let prevouts = psbt_prevouts(psbt)?;
@@ -733,6 +764,91 @@ mod test {
     use bitcoin::{Amount, OutPoint, ScriptBuf, TxIn, absolute, transaction};
 
     use super::*;
+
+    #[test]
+    fn bogus_marker_on_non_p2mr_input_does_not_abort_signing() {
+        use bitcoin::hashes::Hash as _;
+        use bitcoin::psbt::PsbtSighashType;
+        use bitcoin::psbt::raw::ProprietaryKey;
+
+        let secp = Secp256k1::new();
+        let keypair = Keypair::from_seckey_slice(&secp, &[1u8; 32]).unwrap();
+        let xonly = keypair.x_only_public_key().0;
+
+        // A valid single-leaf P2MR output: `<key> OP_CHECKSIG`.
+        let mut script_bytes = vec![0x20];
+        script_bytes.extend_from_slice(&xonly.serialize());
+        script_bytes.push(0xac);
+        let leaf_script = ScriptBuf::from(script_bytes);
+        let leaf_hash = TapLeafHash::from_script(&leaf_script, LeafVersion::TapScript);
+        let mut spk = vec![0x52, 0x20];
+        spk.extend_from_slice(leaf_hash.as_byte_array());
+        let p2mr_spk = ScriptBuf::from(spk);
+        assert!(is_p2mr(&p2mr_spk));
+
+        let tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![
+                TxIn {
+                    previous_output: OutPoint::new(
+                        <bitcoin::Txid as bitcoin::hashes::Hash>::from_byte_array([1; 32]),
+                        0,
+                    ),
+                    ..Default::default()
+                },
+                TxIn {
+                    previous_output: OutPoint::new(
+                        <bitcoin::Txid as bitcoin::hashes::Hash>::from_byte_array([2; 32]),
+                        0,
+                    ),
+                    ..Default::default()
+                },
+            ],
+            output: vec![TxOut {
+                value: Amount::from_sat(5_000),
+                script_pubkey: ScriptBuf::from(vec![0x51]),
+            }],
+        };
+        let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+
+        // Input 0 is not P2MR but carries a bogus marker and an unusable sighash type.
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: ScriptBuf::from(vec![0x51]),
+        });
+        psbt.inputs[0].sighash_type = Some(PsbtSighashType::from_u32(0x04));
+        psbt.inputs[0].proprietary.insert(
+            ProprietaryKey {
+                prefix: PSBT_P2MR_PREFIX.to_vec(),
+                subtype: PSBT_P2MR_LEAF_SCRIPT_SUBTYPE,
+                key: vec![1, 2, 3],
+            },
+            vec![0xac],
+        );
+
+        // Input 1 is a valid P2MR input.
+        psbt.inputs[1].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: p2mr_spk,
+        });
+        psbt.inputs[1].proprietary.insert(
+            ProprietaryKey {
+                prefix: PSBT_P2MR_PREFIX.to_vec(),
+                subtype: PSBT_P2MR_LEAF_SCRIPT_SUBTYPE,
+                key: vec![P2MR_CONTROL_BYTE as u8],
+            },
+            leaf_script.to_bytes(),
+        );
+
+        let signed = sign_ecc(&mut psbt, &keypair, &[0u8; 32]).unwrap();
+        assert_eq!(signed.len(), 1);
+        assert_eq!(signed[0].input_index, 1);
+        assert_eq!(signed[0].leaf_hash, leaf_hash);
+        // The bogus input is left untouched.
+        assert_eq!(psbt.inputs[0].proprietary.len(), 1);
+        assert_eq!(psbt.inputs[1].proprietary.len(), 2);
+    }
 
     #[test]
     fn key_version_zero_matches_bip342_and_shrincs_uses_three() {
