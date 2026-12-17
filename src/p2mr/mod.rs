@@ -264,11 +264,49 @@ pub struct P2mrSigned {
 fn sign_matching_keys<K, E>(
     psbt: &mut Psbt,
     mut match_key: impl FnMut(&bitcoin::psbt::Input, &MrKey) -> Option<K>,
+    ambiguous: impl Fn(usize) -> Option<E>,
     mut make_sig: impl FnMut(&mut K, &[u8; 32]) -> Result<(Vec<u8>, Option<SignatureKind>), E>,
 ) -> Result<Vec<P2mrSigned>, E>
 where
     E: From<SighashError>,
 {
+    let n_inputs = psbt.inputs.len().min(psbt.unsigned_tx.input.len());
+
+    // Read-only preflight: validate every unfinalized input before any signature (and so any
+    // stateful counter) is produced, so that a later bad input cannot leave earlier ones spent.
+    for input_index in 0..n_inputs {
+        if is_finalized(psbt, input_index) || !has_leaves(psbt, input_index) {
+            continue;
+        }
+        let prevouts = psbt_prevouts(psbt)?;
+        let sighash_type = psbt_sighash_type(psbt, input_index)?;
+        let mut matched_leaves: Vec<TapLeafHash> = Vec::new();
+        for InputLeaf { leaf, leaf_hash } in input_leaves(psbt, input_index, &prevouts[input_index])
+        {
+            for key in leaf.keys() {
+                if match_key(&psbt.inputs[input_index], key).is_none() {
+                    continue;
+                }
+                p2mr_sighash(
+                    &psbt.unsigned_tx,
+                    input_index,
+                    &Prevouts::All(&prevouts),
+                    leaf_hash,
+                    key,
+                    sighash_type,
+                )?;
+                if !matched_leaves.contains(&leaf_hash) {
+                    matched_leaves.push(leaf_hash);
+                }
+            }
+        }
+        if matched_leaves.len() > 1 {
+            if let Some(err) = ambiguous(input_index) {
+                return Err(err);
+            }
+        }
+    }
+
     let verify_secp = Secp256k1::verification_only();
     let mut signed = Vec::new();
     for input_index in 0..psbt.inputs.len().min(psbt.unsigned_tx.input.len()) {
@@ -339,6 +377,7 @@ pub fn sign_ecc(
     sign_matching_keys(
         psbt,
         |_, key| (*key == target).then_some(()),
+        |_| None,
         |_, message| {
             let sig = secp.sign_schnorr_with_aux_rand(
                 &secp256k1::Message::from_digest(*message),
@@ -379,6 +418,7 @@ pub fn sign_ecc_xpriv(
             let keypair = Keypair::from_secret_key(&secp, &child.private_key);
             (keypair.x_only_public_key().0 == *ecc_pk).then_some(keypair)
         },
+        |_| None,
         |keypair, message| {
             let sig = secp.sign_schnorr_with_aux_rand(
                 &secp256k1::Message::from_digest(*message),
@@ -395,6 +435,11 @@ pub fn sign_ecc_xpriv(
 ///
 /// Skips keys that already have a valid signature for the input's sighash type (`SIGHASH_DEFAULT`
 /// when unset, adding no trailing byte) so re-running does not consume state.
+///
+/// All unfinalized inputs are checked before any counter is reserved, so an invalid later input
+/// does not consume state for earlier ones. An input with more than one committed leaf that
+/// contains this key is refused with [`SignError::AmbiguousLeaves`], since only one leaf can be
+/// spent and signing each would consume one counter per leaf.
 pub fn sign_shrincs<S: StateStore>(
     psbt: &mut Psbt,
     signer: &mut ShrincsSigner<S>,
@@ -403,6 +448,7 @@ pub fn sign_shrincs<S: StateStore>(
     sign_matching_keys(
         psbt,
         |_, key| (*key == target).then_some(()),
+        |input_index| Some(SignError::AmbiguousLeaves(input_index)),
         |_, message| {
             let sig = signer.sign_message(message, SHRINCS_CONTEXT)?;
             let kind = bdk_shrincs::signature_kind(&sig);
