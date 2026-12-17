@@ -553,11 +553,22 @@ impl DescriptorMeta for ExtendedDescriptor {
         utxo: Option<TxOut>,
         secp: &SecpCtx,
     ) -> Option<DerivedDescriptor> {
+        // A key-origin match only says that one of our keys is involved. Make sure the derived
+        // descriptor really produces the spent output's script before using it, otherwise a
+        // descriptor sharing a key or leaf but with a different tree could be selected.
+        let matches_utxo = |derived: &DerivedDescriptor| {
+            utxo.as_ref()
+                .is_some_and(|txout| derived.script_pubkey() == txout.script_pubkey)
+        };
         if let Some(derived) = self.derive_from_hd_keypaths(&psbt_input.bip32_derivation, secp) {
-            return Some(derived);
+            if matches_utxo(&derived) {
+                return Some(derived);
+            }
         }
         if let Some(derived) = self.derive_from_tap_key_origins(&psbt_input.tap_key_origins, secp) {
-            return Some(derived);
+            if matches_utxo(&derived) {
+                return Some(derived);
+            }
         }
         if self.has_wildcard() {
             // We can't try to bruteforce the derivation index, exit here.
@@ -664,6 +675,23 @@ mod test {
             .unwrap(),
         )
         .unwrap();
+
+        // The key origins match, but the spent output has a different script: must be rejected.
+        let wrong_utxo = TxOut {
+            value: bitcoin::Amount::from_sat(1),
+            script_pubkey: ScriptBuf::new(),
+        };
+        assert!(
+            descriptor
+                .derive_from_psbt_input(&psbt.inputs[0], Some(wrong_utxo), &Secp256k1::new())
+                .is_none()
+        );
+        // Without a known spent output the fallback match cannot be verified either.
+        assert!(
+            descriptor
+                .derive_from_psbt_input(&psbt.inputs[0], None, &Secp256k1::new())
+                .is_none()
+        );
 
         assert!(
             descriptor
