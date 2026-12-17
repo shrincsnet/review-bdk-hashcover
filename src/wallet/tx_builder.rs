@@ -782,6 +782,14 @@ impl<'a, Cs> TxBuilder<'a, Cs> {
     ///
     /// This reduces the size of the PSBT, but some signers might reject them due to the lack of
     /// the `non_witness_utxo`.
+    ///
+    /// # Amount verification
+    ///
+    /// For segwit v0 inputs spent from this wallet, this option also omits `non_witness_utxo`.
+    /// Without the full parent transaction, a signer cannot independently verify the input
+    /// amount, so a check such as the `check_prevouts` helper in the `signing_checks` example
+    /// will reject those inputs. Leave this option unset if you need to verify amounts against
+    /// the previous transaction before signing.
     pub fn only_witness_utxo(&mut self) -> &mut Self {
         self.params.only_witness_utxo = true;
         self
