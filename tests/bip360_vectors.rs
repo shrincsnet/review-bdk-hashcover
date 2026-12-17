@@ -422,6 +422,60 @@ fn p2mr_witness_bytes_match_bip360_spending_vectors() {
     assert_eq!(checked_annex, 1);
 }
 
+fn first_signed_vector() -> (Transaction, Transaction, Vec<TxOut>, usize) {
+    let root = load_spending();
+    let group = &root["scriptPathSpending"][0];
+    let prevouts: Vec<TxOut> = group["given"]["utxosSpent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(parse_utxo)
+        .collect();
+    let unsigned_tx: Transaction = deserialize(&decode_hex(
+        group["given"]["rawUnsignedTx"].as_str().unwrap(),
+    ))
+    .unwrap();
+    let signed_tx: Transaction = deserialize(&decode_hex(
+        group["auxiliary"]["fullySignedTx"].as_str().unwrap(),
+    ))
+    .unwrap();
+    let idx = group["inputSpending"][0]["given"]["txinIndex"]
+        .as_u64()
+        .unwrap() as usize;
+    (unsigned_tx, signed_tx, prevouts, idx)
+}
+
+#[test]
+fn p2mr_non_empty_script_sig_is_rejected() {
+    let (_, mut signed_tx, prevouts, idx) = first_signed_vector();
+    assert!(p2mr::verify_p2mr_input(&signed_tx, idx, &prevouts).is_ok());
+
+    signed_tx.input[idx].script_sig = ScriptBuf::from_bytes(vec![0x51]);
+    assert_eq!(
+        p2mr::verify_p2mr_input(&signed_tx, idx, &prevouts),
+        Err(VerifyError::NonEmptyScriptSig)
+    );
+}
+
+#[test]
+fn p2mr_finalized_psbt_non_empty_script_sig_is_rejected() {
+    use bdk_wallet::bitcoin::Psbt;
+
+    let (unsigned_tx, signed_tx, prevouts, idx) = first_signed_vector();
+    let mut psbt = Psbt::from_unsigned_tx(unsigned_tx).unwrap();
+    for (input, prevout) in psbt.inputs.iter_mut().zip(&prevouts) {
+        input.witness_utxo = Some(prevout.clone());
+    }
+    psbt.inputs[idx].final_script_witness = Some(signed_tx.input[idx].witness.clone());
+    assert!(p2mr::verify_finalized_psbt_input(&psbt, idx).is_ok());
+
+    psbt.inputs[idx].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+    assert_eq!(
+        p2mr::verify_finalized_psbt_input(&psbt, idx),
+        Err(VerifyError::NonEmptyScriptSig)
+    );
+}
+
 #[test]
 fn p2mr_invalid_spends_are_rejected_by_verify_p2mr_input() {
     let root = load_spending();
