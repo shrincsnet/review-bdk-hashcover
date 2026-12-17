@@ -255,6 +255,16 @@ mod file {
         /// is only safe after [marking the key exhausted](StateStore::mark_exhausted) (which takes
         /// no lock and writes a permanent marker that survives any late writer) or after making
         /// sure no signature was released.
+        ///
+        /// On a single host, an operator can check this by comparing the counter stored in
+        /// `<key>.state` with the highest counter that was actually released in a signature. If
+        /// the stored counter is greater than the highest released counter, the interrupted
+        /// reservation only skipped a counter and the lock file can be removed. If it is not,
+        /// or if you cannot tell, mark the key exhausted first.
+        ///
+        /// The lock file is removed, and the directory synced, before a successful call returns,
+        /// so a lock which is left after a clean call can only come from a failed release, which
+        /// is reported as an I/O error.
         Locked(PathBuf),
         /// The state file does not have the expected content.
         Corrupt(PathBuf),
@@ -289,6 +299,15 @@ mod file {
     /// over the previous state before [`reserve`](StateStore::reserve) returns; a lock file per key
     /// excludes concurrent signers.
     ///
+    /// # Filesystem requirements
+    ///
+    /// After renaming a new state over the old one, the store flushes the renamed file and then
+    /// its parent directory, and it does the same after removing the lock file. This only
+    /// protects against power loss on a journaled filesystem that honours those flushes (for
+    /// example ext4, XFS, btrfs, APFS or NTFS). FAT32 and other non-journaled filesystems are not
+    /// supported: after a power loss they can bring back an older state file, which repeats
+    /// counters.
+    ///
     /// # This is not rollback-resistant storage
     ///
     /// A filesystem can be restored from a snapshot or a backup, copied to another machine, or
@@ -302,11 +321,27 @@ mod file {
         dir: PathBuf,
     }
 
-    struct Lock(PathBuf);
+    struct Lock {
+        path: PathBuf,
+        dir: PathBuf,
+        held: bool,
+    }
+
+    impl Lock {
+        /// Removes the lock file and makes the removal durable, reporting any failure.
+        fn release(mut self) -> io::Result<()> {
+            self.held = false;
+            fs::remove_file(&self.path)?;
+            sync_dir(&self.dir)
+        }
+    }
 
     impl Drop for Lock {
+        /// Best-effort cleanup for early exits where no state was written.
         fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
+            if self.held {
+                let _ = fs::remove_file(&self.path);
+            }
         }
     }
 
@@ -326,7 +361,11 @@ mod file {
         fn lock(&self, key: &PublicKey) -> Result<Lock, FileStateStoreError> {
             let path = self.path(key, "lock");
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => Ok(Lock(path)),
+                Ok(_) => Ok(Lock {
+                    path,
+                    dir: self.dir.clone(),
+                    held: true,
+                }),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     Err(FileStateStoreError::Locked(path))
                 }
@@ -368,8 +407,9 @@ mod file {
             file.sync_all()?;
             drop(file);
             fs::rename(&tmp, &path)?;
-            // Make the rename itself durable.
-            File::open(&self.dir)?.sync_all()?;
+            // Flush the renamed file itself, then the directory entry of the rename.
+            File::open(&path)?.sync_all()?;
+            sync_dir(&self.dir)?;
             Ok(())
         }
     }
@@ -378,11 +418,13 @@ mod file {
         type Error = FileStateStoreError;
 
         fn register(&mut self, key: &PublicKey) -> Result<(), Self::Error> {
-            let _lock = self.lock(key)?;
+            let lock = self.lock(key)?;
             if self.read(key)?.is_some() {
                 return Err(FileStateStoreError::AlreadyRegistered);
             }
-            self.write(key, KeyState::Next(0))
+            self.write(key, KeyState::Next(0))?;
+            lock.release()?;
+            Ok(())
         }
 
         fn state(&self, key: &PublicKey) -> Result<Option<KeyState>, Self::Error> {
@@ -408,6 +450,7 @@ mod file {
                 core::mem::forget(lock);
                 return Err(e);
             }
+            lock.release()?;
             Ok(counter)
         }
 
@@ -439,6 +482,7 @@ mod file {
                     return Err(e);
                 }
             }
+            lock.release()?;
             Ok(next_state)
         }
     }
@@ -489,6 +533,57 @@ mod file {
             other => KeyState::Next(parse_decimal(other.strip_prefix("state next ")?)?),
         };
         (content == format_record(key, state)).then_some(state)
+    }
+
+    fn sync_dir(dir: &Path) -> io::Result<()> {
+        File::open(dir)?.sync_all()
+    }
+
+    #[cfg(test)]
+    mod durability_tests {
+        use bdk_shrincs::{PublicKey, Structure};
+
+        use super::{FileStateStore, sync_dir};
+        use crate::shrincs::state::{KeyState, StateStore};
+
+        fn key(tag: u8) -> PublicKey {
+            PublicKey::from_bytes([tag; 48])
+        }
+
+        #[test]
+        fn successful_calls_leave_no_lock_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = FileStateStore::open(dir.path()).unwrap();
+            let k = key(60);
+            let lock = dir.path().join(format!("{k}.lock"));
+            let structure = Structure::balanced(4).unwrap();
+
+            store.register(&k).unwrap();
+            assert!(!lock.exists());
+            assert_eq!(store.reserve(&k, structure).unwrap(), Some(0));
+            assert!(!lock.exists());
+            assert_eq!(store.resume(&k, structure, 3).unwrap(), KeyState::Next(3));
+            assert!(!lock.exists());
+            assert_eq!(store.state(&k).unwrap(), Some(KeyState::Next(3)));
+        }
+
+        #[test]
+        fn release_reports_failure() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FileStateStore::open(dir.path()).unwrap();
+            let k = key(61);
+            let held = store.lock(&k).unwrap();
+            std::fs::remove_file(dir.path().join(format!("{k}.lock"))).unwrap();
+            // The lock file is already gone, so releasing it must be reported, not swallowed.
+            assert!(held.release().is_err());
+        }
+
+        #[test]
+        fn sync_dir_reports_missing_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(sync_dir(dir.path()).is_ok());
+            assert!(sync_dir(&dir.path().join("missing")).is_err());
+        }
     }
 }
 
