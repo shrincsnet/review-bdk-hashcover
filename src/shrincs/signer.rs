@@ -129,12 +129,26 @@ impl<S: StateStore> ShrincsSigner<S> {
     /// Use the largest of them with
     /// [`TxBuilder::shrincs_signature_size`](crate::TxBuilder::shrincs_signature_size) so that
     /// the wallet estimates fees for the signatures it will actually get.
-    pub fn next_signature_sizes(&self, n: usize) -> Result<Vec<usize>, S::Error> {
+    ///
+    /// Fails with the same error as [`ShrincsSigner::sign_message`] would if the stateful path
+    /// would be used but the key's tree is unusable (depth zero) or has more leaves than the
+    /// signer's limit.
+    pub fn next_signature_sizes(&self, n: usize) -> Result<Vec<usize>, SignError<S::Error>> {
         let structure = self.structure();
+        if structure.depth() == 0 {
+            return Err(SignError::Shrincs(
+                bdk_shrincs::Error::InvalidFxmssStructure,
+            ));
+        }
         let mut state = match &self.store {
-            Some(store) => store.state(&self.public_key)?,
+            Some(store) => store.state(&self.public_key).map_err(SignError::State)?,
             None => None,
         };
+        if structure.leaf_count().is_none_or(|n| n > self.max_leaves)
+            && state.is_some_and(|state| state.usable_counter(structure).is_some())
+        {
+            return Err(SignError::Shrincs(bdk_shrincs::Error::TreeTooLarge));
+        }
         Ok((0..n)
             .map(|_| {
                 let counter = state.and_then(|state| state.usable_counter(structure));
@@ -150,7 +164,7 @@ impl<S: StateStore> ShrincsSigner<S> {
     }
 
     /// The largest size among the next `n` signatures, including one byte for a sighash type.
-    pub fn max_next_signature_size(&self, n: usize) -> Result<usize, S::Error> {
+    pub fn max_next_signature_size(&self, n: usize) -> Result<usize, SignError<S::Error>> {
         Ok(self
             .next_signature_sizes(n.max(1))?
             .into_iter()
@@ -171,6 +185,12 @@ impl<S: StateStore> ShrincsSigner<S> {
         ctx: &[u8],
     ) -> Result<Vec<u8>, SignError<S::Error>> {
         let structure = self.secret_key.structure();
+        // Refuse an unusable tree before any counter is reserved.
+        if structure.depth() == 0 {
+            return Err(SignError::Shrincs(
+                bdk_shrincs::Error::InvalidFxmssStructure,
+            ));
+        }
         let counter = match &mut self.store {
             Some(store) => {
                 if structure.leaf_count().is_none_or(|n| n > self.max_leaves)
