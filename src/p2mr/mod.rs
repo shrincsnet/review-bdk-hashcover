@@ -735,6 +735,12 @@ mod test {
     use super::*;
 
     #[test]
+    fn max_depth_is_128() {
+        // The control block carries at most 128 branch hashes, so no tree may be deeper.
+        assert_eq!(MR_MAX_DEPTH, 128);
+    }
+
+    #[test]
     fn key_version_zero_matches_bip342_and_shrincs_uses_three() {
         let tx = Transaction {
             version: transaction::Version::TWO,
