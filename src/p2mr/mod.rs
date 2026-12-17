@@ -358,6 +358,11 @@ pub fn sign_ecc(
 /// x-only key matches the leaf key, and adds a BIP 340 signature (unless a valid signature for
 /// the input's sighash type is already present). `aux` is the auxiliary randomness for BIP 340
 /// signing.
+///
+/// A PSBT input's `tap_key_origins` holds a single origin per x-only key. If a descriptor names
+/// the same x-only key under two different masters, only one origin is recorded, and a signer
+/// whose master matches the other origin signs nothing for that key and still returns `Ok`. An
+/// empty result therefore does not prove that the key is not yours.
 pub fn sign_ecc_xpriv(
     psbt: &mut Psbt,
     master: &Xpriv,
