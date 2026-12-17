@@ -413,6 +413,11 @@ impl DescriptorMeta for ExtendedDescriptor {
 
     // A Pay-to-Merkle-Root output is spent like a taproot script path: the signature message
     // commits to every spent output, so a signer needs no previous transaction.
+    //
+    // Note: mr() descriptors should be built with `Descriptor::from_str`. Strings parsed with the
+    // public `Tree::from_str` are not yet accepted by `FromTree` for `Mr`, because the
+    // round-bracket parser cannot read `mr({L,R})` and produces a leaf shape that
+    // `MrTreeNode::from_tree` rejects.
     fn is_taproot(&self) -> bool {
         matches!(self.desc_type(), DescriptorType::Tr | DescriptorType::Mr)
     }
