@@ -1,0 +1,34 @@
+finding_id	severity	finding_type	bucket	proposal_slug	reason
+FND-046596	low	impl-bug	draft_pr	harden-file-state-store-lock-and-exhaustion	Both findings are in the same file and subsystem (FileStateStore locking). The fixes are specific, small and testable, so they are consolidated into one PR.
+FND-046636	low	impl-bug	decision_issue	p2mr-sighash-type-policy	All three findings concern how sighash types are handled in the same signing code. The fix for each depends on one upstream policy: whether to default-reject, opt in, or support ANYONECANPAY, and what fee-verification claims hold under it. Fixing the prevout collection for ANYONECANPAY would contradict a default-reject policy, so the decision comes first.
+FND-046646	low	impl-bug	draft_pr	sign-shrincs-preflight-before-reserve	Both findings concern the same function and the same counter-reservation loop in sign_shrincs. Each has a concrete, unit-testable fix, so one reviewable PR is better than two.
+FND-046761	informational	vector-gap	draft_pr	add-p2mr-spend-tests	This is purely additive test and vector work that can be reviewed on its own.
+FND-047231	low	impl-bug	draft_pr	durable-state-write-and-lock-release	Both findings concern missing fsync calls in the same write and release path and are fixed by the same small, mechanical edits.
+FND-047235	low	impl-bug	draft_pr	psbt-updater-origin-conflict	The conflict-error option is concrete and testable, and alternative designs can follow later if the maintainers want them.
+FND-047243	low	impl-bug	draft_pr	p2mr-marker-validation-before-prevouts	This is a single localized fix that stands apart from the signer and verifier changes.
+FND-047551	low	impl-bug	decision_issue	fix-p2mr-psbt-deep-leaf-deserialize	The fix alternatives differ in compatibility: changing the PSBT proprietary key layout is a format decision, and capping depth is a descriptor policy decision. Neither should be coded before maintainers choose.
+FND-047554	low	impl-bug	draft_pr	sign-shrincs-preflight-before-reserve	Both findings concern the same function and the same counter-reservation loop in sign_shrincs. Each has a concrete, unit-testable fix, so one reviewable PR is better than two.
+FND-047575	low	impl-bug	draft_pr	psbt-finalizer-p2mr-integrity	All three findings sit in the same finalize path and share the same fix area and tests.
+FND-047589	low	impl-bug	draft_pr	verify-psbt-script-before-finalize	The fix is a localized guard with a clear failing test case.
+FND-047672	informational	vector-gap	draft_pr	p2mr-sighash-cache-and-aux-tests	Both touch the same sign_ecc and sighash path, and the new test also guards the cache refactor.
+FND-047708	informational	docs	draft_pr	p2mr-verifier-scriptsig-and-docs	Both findings concern the verifier entry points and their contract, so one PR covers the code and the docs.
+FND-047991	low	impl-bug	draft_pr	descriptor-key-depth-overflow-guard	This is a single, well-scoped panic fix with an obvious test.
+FND-048053	low	impl-bug	draft_pr	mr-weight-and-duplicate-key-fixes	Both are small fixes in the mr descriptor code with no design choices needed.
+FND-048485	low	impl-bug	decision_issue	multi-mr-weight-limit-policy	Hard-rejecting versus warning is a policy choice that affects descriptor compatibility, and the check could live in the miniscript fork or in the wallet.
+FND-048677	low	impl-bug	draft_pr	mr-tree-parse-roundtrip	This is a contained parser and from_tree fix with a clear test.
+FND-049136	low	impl-bug	draft_pr	p2mr-sighash-cache-and-aux-tests	Both touch the same sign_ecc and sighash path, and the new test also guards the cache refactor.
+FND-049417	low	impl-bug	draft_pr	shrincs-key-import-validation	Both findings are about SHRINCS key and structure validation in the same subsystem, and each has a concrete, unit-testable fix.
+FND-050023	low	impl-bug	decision_issue	p2mr-sighash-type-policy	All three findings concern how sighash types are handled in the same signing code. The fix for each depends on one upstream policy: whether to default-reject, opt in, or support ANYONECANPAY, and what fee-verification claims hold under it. Fixing the prevout collection for ANYONECANPAY would contradict a default-reject policy, so the decision comes first.
+FND-050028	low	impl-bug	draft_pr	psbt-finalizer-p2mr-integrity	All three findings sit in the same finalize path and share the same fix area and tests.
+FND-050286	medium	impl-bug	draft_pr	harden-file-state-store-lock-and-exhaustion	Both findings are in the same file and subsystem (FileStateStore locking). The fixes are specific, small and testable, so they are consolidated into one PR.
+FND-050289	medium	impl-bug	draft_pr	harden-state-store-file-creation	This is a specific, testable hardening change confined to the file-creation code in one file.
+FND-050386	medium	impl-bug	draft_pr	psbt-finalizer-p2mr-integrity	All three findings sit in the same finalize path and share the same fix area and tests.
+FND-050451	low	impl-bug	draft_pr	mr-weight-and-duplicate-key-fixes	Both are small fixes in the mr descriptor code with no design choices needed.
+FND-050612	medium	impl-bug	draft_pr	durable-state-write-and-lock-release	Both findings concern missing fsync calls in the same write and release path and are fixed by the same small, mechanical edits.
+FND-050652	low	impl-bug	draft_pr	p2mr-verifier-scriptsig-and-docs	Both findings concern the verifier entry points and their contract, so one PR covers the code and the docs.
+FND-052015	low	discrepancy	draft_pr	shrincs-key-import-validation	Both findings are about SHRINCS key and structure validation in the same subsystem, and each has a concrete, unit-testable fix.
+FND-053662	low	impl-bug	draft_pr	mrtree-combine-height-and-leaf-caps	Both findings stem from MrTree::combine lacking cached height and caps, and one change fixes both.
+FND-065535	medium	sec	decision_issue	p2mr-sighash-type-policy	All three findings concern how sighash types are handled in the same signing code. The fix for each depends on one upstream policy: whether to default-reject, opt in, or support ANYONECANPAY, and what fee-verification claims hold under it. Fixing the prevout collection for ANYONECANPAY would contradict a default-reject policy, so the decision comes first.
+FND-065537	medium	discrepancy	draft_pr	only-witness-utxo-segwit-v0-docs-check	This is a contained documentation, error-message and test fix in one subsystem and can be reviewed independently. It deliberately leaves the flag's behavior unchanged, so no upstream design decision is needed.
+FND-065900	low	impl-bug	draft_pr	mrtree-combine-height-and-leaf-caps	Both findings stem from MrTree::combine lacking cached height and caps, and one change fixes both.
+FND-068175	informational	docs	dossier_only		It corrects an internal record and changes no behavior, so it belongs in the dossier table without a PR or issue.
